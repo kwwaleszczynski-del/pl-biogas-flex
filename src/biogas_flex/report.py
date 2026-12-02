@@ -22,8 +22,17 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from biogas_flex.backtest import SETTLEMENT_COLUMNS, payback  # noqa: E402
-from biogas_flex.config import (END, MULTIPLIERS, START, STORAGE_HOURS, CostParams, PlantParams,  # noqa: E402
-                                SupportParams, capex, design_plant)
+from biogas_flex.config import (  # noqa: E402
+    END,
+    MULTIPLIERS,
+    START,
+    STORAGE_HOURS,
+    CostParams,
+    PlantParams,
+    SupportParams,
+    capex,
+    design_plant,
+)
 
 log = logging.getLogger(__name__)
 
@@ -48,17 +57,47 @@ SUPPORT_SHORT = {
     "fip_neg6": "FIP-like,\nnone in >=6 h\nnegative runs", "fip_neg1": "FIP-like,\nnone at any\nnegative price",
 }
 KEYS = ["multiplier", "storage_h", "strategy", "scenario"]
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
-def periods(months: list[str]) -> dict[str, list[str]]:
-    """Named sub-periods as lists of months present in the results."""
+def periods(months: list[str], partial_last: bool = False) -> dict[str, list[str]]:
+    """Named sub-periods as lists of months present in the results.
+
+    When the last month is incomplete (``partial_last``), the last calendar year is a part of a year, and annualising
+    it mixes seasons; equal windows "YYYY Jan-MMM" (the complete months of the last year, in every year) make the
+    years comparable."""
     last = months[-1]
     y, m = int(last[:4]), int(last[5:])
     first12 = f"{y - 1}-{m + 1:02d}" if m < 12 else f"{y}-01"
     out = {"all": months, "last12": [x for x in months if x >= first12]}
-    for year in sorted({x[:4] for x in months}):
+    years = sorted({x[:4] for x in months})
+    for year in years:
         out[year] = [x for x in months if x.startswith(year)]
+    window = m - 1 if partial_last else m
+    if 1 <= window < 12:
+        name = "Jan" if window == 1 else f"Jan-{MONTH_NAMES[window - 1]}"
+        equal = {f"{year} {name}": [x for x in months if x.startswith(year) and int(x[5:]) <= window] for year in years}
+        equal = {k: v for k, v in equal.items() if len(v) == window}
+        if len(equal) >= 2:          # a window is only useful to compare years
+            out.update(equal)
     return out
+
+
+def last_month_partial(monthly: pd.DataFrame) -> bool:
+    """True when the last month of the results holds fewer days than the calendar month."""
+    last = sorted(monthly["month"].unique())[-1]
+    days = monthly[monthly["month"] == last]["days"].max()
+    return int(days) < pd.Period(last, freq="M").days_in_month
+
+
+def period_labels(names, end: date = END) -> dict[str, str]:
+    labels = {"all": "Whole period", "last12": "Last 12 months"}
+    for n in names:
+        if n == str(end.year) and end < date(end.year, 12, 31):
+            labels[n] = f"{n} (1 Jan-{end.day} {MONTH_NAMES[end.month - 1]}, annualised)"
+        elif " " in n:
+            labels[n] = f"{n}, equal window"
+    return labels
 
 
 def annualise(monthly: pd.DataFrame, months: list[str] | None = None) -> pd.DataFrame:
@@ -225,6 +264,57 @@ def fig_support(sup: pd.DataFrame, design: tuple[float, float], path: Path):
     _save(fig, path)
 
 
+def startcost_summary(monthly: pd.DataFrame, costs: CostParams, market: str) -> pd.DataFrame:
+    """Whole-period figures per design, strategy and cost per start; extra = above 1x baseload at the same cost."""
+    df = monthly[monthly["scenario"] == "merchant"]
+    rows = []
+    for cost, g in df.groupby("cost_per_start"):
+        table = annualise(g)
+        base = table[(table["multiplier"] == BASELINE[0]) & (table["storage_h"] == BASELINE[1]) &
+                     (table["strategy"] == BASELINE[2])]
+        econ = economics(table, costs, float(base["net"].iloc[0]))
+        econ.insert(0, "cost_per_start", cost)
+        rows.append(econ)
+    out = pd.concat(rows, ignore_index=True)
+    out = out[out["multiplier"] > 1.0].copy()
+    pf = out[out["strategy"] == "milp_perfect"].set_index(["cost_per_start", "multiplier", "storage_h"])["extra_net"]
+    mf = out[out["strategy"] == "milp_forecast"].set_index(["cost_per_start", "multiplier", "storage_h"])["extra_net"]
+    key = pd.MultiIndex.from_frame(out[["cost_per_start", "multiplier", "storage_h"]])
+    out["share_of_perfect"] = out["extra_net"].to_numpy() / pf.reindex(key).to_numpy()
+    out["share_of_realizable_milp"] = out["extra_net"].to_numpy() / mf.reindex(key).to_numpy()
+    out["starts_per_engine"] = out["starts"] / out["multiplier"].map(lambda m: len(design_plant(m, 2.0).engines))
+    out.insert(0, "market", market)
+    return out
+
+
+def fig_startcost(table: pd.DataFrame, path: Path):
+    markets = sorted(table["market"].unique(), key=lambda mk: mk != "PL")
+    fig, axes = plt.subplots(1, len(markets), figsize=(11, 4.6), sharey=True)
+    axes = np.atleast_1d(axes)
+    shades = {(1.5, 8.0): "#8fb6f0", (2.0, 12.0): "#2a78d6", (3.0, 24.0): "#1b3f8f"}
+    styles = {"milp_forecast": "-", "milp_perfect": "--", "rank_forecast": ":"}
+    for ax, market in zip(axes, markets):
+        t = table[table["market"] == market]
+        for (m, h), color in shades.items():
+            for st, ls in styles.items():
+                r = t[(t["multiplier"] == m) & (t["storage_h"] == h) & (t["strategy"] == st)].sort_values("cost_per_start")
+                ax.plot(r["cost_per_start"], r["extra_net"] / 1000, ls=ls, marker="o", ms=3, color=color)
+        ax.axhline(0, color="black", lw=0.8)
+        ax.axvline(PlantParams().start_cost, color="#898781", lw=0.8, ls="-.")
+        ax.set_xlabel("Cost per engine start [PLN]")
+        ax.set_title(market)
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel("Extra net margin vs 1x baseload\n[thousand PLN / year]")
+    # two short legends below the panels: colour = design, line style = strategy
+    handles = [plt.Line2D([], [], color=c, lw=2, label=f"{m:g}x / {h:g} h") for (m, h), c in shades.items()]
+    handles += [plt.Line2D([], [], color="#52514e", ls=ls, label=LABELS[st]) for st, ls in styles.items()]
+    fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=8, frameon=False)
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------- dashboard
 
 def _week_prices(data_dir: Path, market: str, days: list[str]) -> dict:
@@ -249,7 +339,8 @@ def site_data(monthly: dict[str, pd.DataFrame], weeks: dict, week_prices: dict, 
         "generated": datetime.now().strftime("%Y-%m-%d"),
         "period": [str(START), str(END)],
         "months": months,
-        "periods": periods(months),
+        "periods": periods(months, last_month_partial(next(iter(monthly.values())))),
+        "period_labels": period_labels(periods(months, last_month_partial(next(iter(monthly.values()))))),
         "multipliers": list(MULTIPLIERS),
         "storage": list(STORAGE_HOURS),
         "strategies": list(LABELS),
@@ -275,7 +366,7 @@ def site_data(monthly: dict[str, pd.DataFrame], weeks: dict, week_prices: dict, 
         if wk:
             days = wk["days"]
 
-            def series(key, field):
+            def series(key, field, days=days, wk=wk):
                 out = []
                 for d in days:
                     s = wk["schedules"][key][d]
@@ -331,7 +422,7 @@ def build_all(data_dir: Path, results_dir: Path, docs_dir: Path, costs: CostPara
         summaries[market] = summ
         summ.to_csv(results_dir / f"summary_{market}.csv", index=False, float_format="%.2f")
         by_period = []
-        for name, ms in periods(months).items():
+        for name, ms in periods(months, last_month_partial(monthly[market])).items():
             s = summary(monthly[market], costs, ms)
             s.insert(0, "period", name)
             by_period.append(s)
@@ -351,6 +442,13 @@ def build_all(data_dir: Path, results_dir: Path, docs_dir: Path, costs: CostPara
         support = annualise(sm)
         support.to_csv(results_dir / "support_PL_summary.csv", index=False, float_format="%.2f")
         fig_support(support, (2.0, 12.0), img / "support_PL.png")
+    startcost = None
+    parts = [startcost_summary(pd.read_csv(p), costs, p.name.split("_")[1])
+             for p in sorted(results_dir.glob("startcost_*_monthly.csv"))]
+    if parts:
+        startcost = pd.concat(parts, ignore_index=True)
+        startcost.to_csv(results_dir / "startcost_summary.csv", index=False, float_format="%.4f")
+        fig_startcost(startcost, img / "startcost.png")
     fleet = None
     fpath = results_dir / "germany_fleet_monthly.csv"
     if fpath.exists():
@@ -359,5 +457,10 @@ def build_all(data_dir: Path, results_dir: Path, docs_dir: Path, costs: CostPara
     if monthly:
         sup_rows = support[["multiplier", "storage_h", "strategy", "scenario", "net", "sales", "gen_mwh",
                             "neg_export_mwh", "starts"]] if support is not None else None
-        write_site(site_data(monthly, weeks, week_prices, sup_rows, fleet, costs), docs_dir)
+        data = site_data(monthly, weeks, week_prices, sup_rows, fleet, costs)
+        if startcost is not None:
+            cols = ["market", "cost_per_start", "multiplier", "storage_h", "strategy", "extra_net", "payback_years",
+                    "starts", "share_of_perfect"]
+            data["startcost"] = _columns(startcost[cols].replace([np.inf, -np.inf], np.nan).round(4))
+        write_site(data, docs_dir)
     log.info("report written to %s and %s", results_dir, docs_dir)

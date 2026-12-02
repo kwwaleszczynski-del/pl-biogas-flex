@@ -86,6 +86,9 @@ cost assumptions; not investment advice.</p>
 </div>
 
 <div class="tiles" id="tiles"></div>
+<p class="note">Every figure in the tiles, charts and grid assumes 50 PLN per engine start. Starts are the largest
+operating cost of the flexible plant, so the section "Cost per engine start" below shows how the headline designs
+change at 0-500 PLN per start.</p>
 
 <div class="grid2">
   <div class="card"><div id="bars" class="chart"></div></div>
@@ -96,6 +99,15 @@ purchases, maintenance and engine starts; the dot is the net margin). The first 
 at full load, 2 h of gas storage. Right: the design grid; the outlined cell is the selection. Realizable = MILP on an
 as-of price forecast made before gate closure; perfect foresight = the same MILP on the actual prices (upper bound
 of a day-by-day plan).</p>
+
+<h2>Cost per engine start</h2>
+<div class="card scroll"><table id="startcost"></table></div>
+<p class="note" id="startnote">Headline designs re-optimised for each cost per start (merchant, whole period, selected
+market). Extra margin above today's plant at the same cost per start, thousand PLN per year; payback with the
+assumed capex and fixed opex. The price-rank rule ignores start costs when it plans, so it loses most as starts get
+dearer. 50 PLN is about 11-12 EUR: one study of an Austrian biogas plant assumed 10 EUR for a cold and 5 EUR for a
+warm start (Saracevic et al. 2020), and below ~1,000 starts a year many pre-lubricated engines show no extra
+bearing wear (top agrar 2017). Ask the engine's service provider for the real figure.</p>
 
 <h2>Dispatch in an example week</h2>
 <div class="card"><div id="week" class="chart tall"></div></div>
@@ -134,7 +146,7 @@ const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).
 const fmt = (v, d = 0) => (v === null || !isFinite(v)) ? "n/a" : v.toLocaleString("en-US", {maximumFractionDigits: d, minimumFractionDigits: d});
 const STRAT = D.strategies;
 const SCOL = {baseload: "--base", rank_forecast: "--warm", rank_perfect: "--warm2", milp_forecast: "--accent", milp_perfect: "--accent2"};
-const PERIOD_LABELS = {all: "Whole period", last12: "Last 12 months"};
+const PERIOD_LABELS = Object.assign({all: "Whole period", last12: "Last 12 months"}, D.period_labels || {});
 
 function fill(sel, items, labels) {
   sel.innerHTML = items.map(v => `<option value="${v}">${labels ? labels[v] || v : v}</option>`).join("");
@@ -271,6 +283,33 @@ function drawWeek(c) {
     "Engines are committed per clock hour; output still follows the quarter-hour prices. Storage starts and ends every day at 50%.";
 }
 
+function drawStartCost(c) {
+  const t = D.startcost;
+  if (!t) { $("startcost").innerHTML = "<tr><td>not computed</td></tr>"; return; }
+  const rows = t.market.map((_, i) => i).filter(i => t.market[i] === c.market);
+  const costs = [...new Set(rows.map(i => t.cost_per_start[i]))].sort((a, b) => a - b);
+  const designs = [...new Set(rows.map(i => `${t.multiplier[i]}|${t.storage_h[i]}`))];
+  const get = (d, st, cost, f) => {
+    const [m, h] = d.split("|").map(Number);
+    const i = rows.find(j => t.multiplier[j] === m && t.storage_h[j] === h && t.strategy[j] === st && t.cost_per_start[j] === cost);
+    return i === undefined ? null : t[f][i];
+  };
+  let html = "<tr><th>Design</th><th>PLN per start</th><th>Realizable, k PLN/yr</th><th>Perfect foresight</th>" +
+             "<th>Realizable / perfect</th><th>Rank rule, forecast</th><th>Starts per year</th><th>Payback (realizable)</th></tr>";
+  for (const d of designs) {
+    const [m, h] = d.split("|");
+    for (const cost of costs) {
+      const rt = get(d, "milp_forecast", cost, "extra_net"), pf = get(d, "milp_perfect", cost, "extra_net");
+      const rk = get(d, "rank_forecast", cost, "extra_net"), pb = get(d, "milp_forecast", cost, "payback_years");
+      const strong = cost === D.plant.start_cost ? " style='font-weight:600'" : "";
+      html += `<tr${strong}><td>${m}x / ${h} h</td><td>${fmt(cost)}</td><td>${fmt(rt / 1000)}</td><td>${fmt(pf / 1000)}</td>` +
+              `<td>${pf > 0 ? fmt(100 * rt / pf) + "%" : "n/a"}</td><td>${fmt(rk / 1000)}</td>` +
+              `<td>${fmt(get(d, "milp_forecast", cost, "starts"))}</td><td>${pb === null ? "never" : (pb > 100 ? "> 100 y" : fmt(pb, 1) + " y")}</td></tr>`;
+    }
+  }
+  $("startcost").innerHTML = html;
+}
+
 function drawSupport() {
   const s = D.support;
   if (!s || !s.rows) { $("support").innerHTML = "<tr><td>not computed</td></tr>"; return; }
@@ -339,14 +378,14 @@ function draw() {
   const c = current();
   $("multOut").textContent = `${c.m}x (${fmt(c.m * 500)} kW)`;
   $("storOut").textContent = `${c.h} h`;
-  drawTiles(c); drawBars(c); drawHeat(c); drawWeek(c);
+  drawTiles(c); drawBars(c); drawHeat(c); drawStartCost(c); drawWeek(c);
 }
 
 function init() {
   $("p0").textContent = D.period[0]; $("p1").textContent = D.period[1]; $("gen").textContent = D.generated;
   fill($("market"), Object.keys(D.markets), {PL: "Poland (PSE)", DE: "Germany (SMARD)"});
   // year keys look like integers, which JS objects list first: put the named periods first explicitly
-  const pl = ["all", "last12"].concat(Object.keys(D.periods).filter(p => !(p in PERIOD_LABELS)).sort());
+  const pl = ["all", "last12"].concat(Object.keys(D.periods).filter(p => p !== "all" && p !== "last12").sort());
   fill($("period"), pl, Object.fromEntries(pl.map(p => [p, PERIOD_LABELS[p] || p])));
   $("period").value = "all";
   fill($("metric"), ["rt", "pf", "share", "payback"], {rt: "Extra margin, realizable", pf: "Extra margin, perfect foresight", share: "Realizable share", payback: "Payback"});

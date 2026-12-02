@@ -34,3 +34,16 @@ biogas_flex = ["templates/*.html"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 132
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B905"]   # zip() over sequences of equal length by construction
+
+[tool.ruff.lint.isort]
+known-first-party = ["biogas_flex"]
+known-local-folder = ["conftest"]

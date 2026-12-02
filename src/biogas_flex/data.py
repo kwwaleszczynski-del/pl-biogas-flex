@@ -7,7 +7,8 @@ day-ahead products on delivery day 2025-10-01 (SDAC); the switch is detected in 
 
 Sources:
     PL  2024-06-14 onwards: SDAC price of the Polish bidding zone, PSE report `csdac-pln` (via pse-opendata)
-        before:              hourly RCE from the PSE legacy export `PL_CENY_RYN_EN`
+        before:              hourly RCE from the PSE legacy export `PL_CENY_RYN_EN` (close to, but not the same as,
+                             the day-ahead auction price: see `legacy_rce_check`)
     DE  SMARD (Bundesnetzagentur, CC BY 4.0): day-ahead price DE-LU (filter 4169), biomass generation (4066)
     FX  ECB reference rate PLN per EUR (EXR.D.PLN.EUR.SP00.A)
 
@@ -23,7 +24,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,7 @@ log = logging.getLogger(__name__)
 SMARD_URL = "https://www.smard.de/app/chart_data"
 SMARD_PRICE = (4169, "DE-LU")      # day-ahead price, EUR/MWh
 SMARD_BIOMASS = (4066, "DE")       # net generation from biomass, MWh per interval
+SMARD_PL_PRICE = (257, "DE-LU")    # day-ahead price of the Polish bidding zone, EUR/MWh (used only to check the legacy RCE)
 ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.PLN.EUR.SP00.A"
 QUARTER_COLUMNS = ["start_utc", "business_date", "price"]
 
@@ -109,7 +111,7 @@ def smard_series(filter_id: int, region: str, start: date, end: date, cache_dir:
     index = _get(f"{SMARD_URL}/{filter_id}/{region}/index_{resolution}.json").json()["timestamps"]
     lo = pd.Timestamp(start).tz_localize(TZ) - pd.Timedelta(days=8)
     hi = pd.Timestamp(end + timedelta(days=1)).tz_localize(TZ)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     parts = []
     for ts in index:
         t0 = pd.Timestamp(ts, unit="ms", tz="UTC")
@@ -207,6 +209,25 @@ def to_days(q: pd.DataFrame) -> list[Day]:
 def first_quarter_hour_day(days: list[Day]) -> date | None:
     """First delivery day with quarter-hour products (prices differ within an hour)."""
     return next((d.date for d in days if d.dt < 1.0), None)
+
+
+def legacy_rce_check(client, cache_dir: Path, start: date = date(2024, 1, 1), end: date = date(2024, 7, 14)):
+    """Polish prices used here (legacy RCE before 14.06.2024, PSE SDAC after) against the SMARD day-ahead price of
+    the Polish zone converted with the ECB rate, hourly. Returns (statistics per source, hourly frame)."""
+    q = load_pl_prices(client, start, end)
+    q["hour"] = q["start_utc"].dt.floor("h")
+    hourly = q.groupby("hour").agg(pln=("price", "mean"), business_date=("business_date", "first"))
+    eur = smard_series(*SMARD_PL_PRICE, start, end, cache_dir, resolution="hour")
+    fx = eur_pln(start, end, cache_dir)
+    j = hourly.join(eur.rename("eur"), how="inner")
+    j["auction_pln"] = j["eur"] * j["business_date"].map(fx)
+    j["diff"] = j["pln"] - j["auction_pln"]
+    j["source"] = np.where(j["business_date"] < API_FIRST_DAY, "legacy RCE", "PSE SDAC (csdac-pln)")
+    stats = j.groupby("source").apply(lambda g: pd.Series({
+        "hours": len(g), "first": str(g["business_date"].min()), "last": str(g["business_date"].max()),
+        "corr": g["pln"].corr(g["auction_pln"]), "mean_abs_diff_pln": g["diff"].abs().mean(),
+        "p99_abs_diff_pln": g["diff"].abs().quantile(0.99), "mean_diff_pln": g["diff"].mean()}), include_groups=False)
+    return stats.reset_index(), j
 
 
 def biomass_generation(start: date, end: date, cache_dir: Path) -> pd.Series:

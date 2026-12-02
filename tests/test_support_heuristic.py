@@ -103,3 +103,12 @@ def test_strategies_rank_as_expected(week_days):
     base = annualise(run_strategy(ctx, one, "baseload")[0])["net"]
     rank = annualise(run_strategy(ctx, one, "rank_perfect")[0])["net"]
     assert rank == pytest.approx(base)          # a 1x plant has nothing to shift with the rule
+
+
+def test_start_cost_tasks_keep_default_file_names():
+    from biogas_flex.runner import _start_suffix
+    base = ("ctx", 2.0, 12.0, "milp_forecast", "merchant", ())
+    assert _start_suffix(base) == ""
+    assert _start_suffix(base + (None,)) == ""
+    assert _start_suffix(base + (PlantParams().start_cost,)) == ""
+    assert _start_suffix(base + (200.0,)) == "_start200"

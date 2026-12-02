@@ -5,6 +5,7 @@ import pandas as pd
 
 from biogas_flex.data import expected_quarters, first_quarter_hour_day, spread_hourly, to_days
 from biogas_flex.forecast import profile_forecast, quarter_slots, trailing_mean
+
 from conftest import quarter_frame
 
 
